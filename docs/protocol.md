@@ -217,7 +217,28 @@ Per alert received:
 | `firing`, unknown fingerprint | Opening, message notified, first reminder scheduled |
 | `firing`, alert already open | **Silent refresh**, no message |
 | `resolved`, alert open | Closing, discreet resolution message |
+| `resolved`, alert open, label `close="manual"`, not acknowledged | **Held**: stays open, reminders go on, no message — see below |
 | `resolved`, never seen open | Ignored — one does not invent an alert in order to close it |
+
+The response counts each case: `{"opened", "resolved", "refreshed", "held"}`.
+
+#### `close="manual"`: an alert that must be seen
+
+Some alerts are brief and must not go unnoticed: an intrusion attempt lasts minutes, so
+a rule over a short window recovers long before morning. Closed by its resolution, such
+an alert stops reminding, and its resolution message **replaces** its notification on
+the phone — gone before anybody saw it.
+
+An alerting rule that sets the label `close: manual` opts out of that. When its source
+recovers while nobody has acknowledged it, the recovery is **held**: the alert stays
+`firing`, keeps its reminders and its notification, and records `source_resolved_at`
+(also shown as a `source_resolved` entry in its timeline). The **acknowledgement** then
+closes it, dated when the source recovered, with the usual discreet resolution message.
+Already acknowledged when the source recovers, it closes at once like any alert. Firing
+again before anybody looked, it is the same occurrence going on: `source_resolved_at`
+is cleared and the alert waits for its source again. Manual close works as always.
+
+Any other value of the label, or its absence, keeps the default behaviour.
 
 The silent refresh is what makes it possible to keep `repeat_interval` at a
 **moderate** value on the Alertmanager side instead of neutralising it: the repeat
@@ -261,7 +282,9 @@ The alerts of a single channel, `open=1` restricting to those still open.
 **Purely local** acknowledgement. Nothing is written back to Alertmanager: the alert
 stays visible in the dashboards, and the phone never writes into the chain it watches.
 Acknowledging is not resolving — the alert stays `firing`, only its reminders stop.
-The author and the time are kept.
+The author and the time are kept. The one exception is a `close="manual"` alert whose
+source already recovered (`source_resolved_at` set): it was only waiting to be seen,
+so the acknowledgement also closes it.
 
 The `DELETE` takes the acknowledgement back: the gesture is made half asleep, on the
 wrong alert about as often as on the right one, and with no way back one would have to

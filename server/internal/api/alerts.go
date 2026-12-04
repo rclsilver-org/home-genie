@@ -59,6 +59,9 @@ type alertPayload struct {
 	// Occurrences tells an alert that beats from an alert that is stable.
 	Occurrences   int `json:"occurrences"`
 	ReminderCount int `json:"reminder_count"`
+	// SourceResolvedAt is set on a close=manual alert still open although its
+	// source recovered: it waits for an acknowledgement.
+	SourceResolvedAt *time.Time `json:"source_resolved_at,omitempty"`
 }
 
 // handleIngestAlertmanager consumes the Alertmanager webhook.
@@ -90,7 +93,7 @@ func (s *Server) handleIngestAlertmanager(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	opened, resolved, refreshed := 0, 0, 0
+	opened, resolved, refreshed, held := 0, 0, 0, 0
 	for _, incoming := range payload.Alerts {
 		switch s.applyAlert(channel, incoming) {
 		case resultOpened:
@@ -99,14 +102,16 @@ func (s *Server) handleIngestAlertmanager(w http.ResponseWriter, r *http.Request
 			resolved++
 		case resultRefreshed:
 			refreshed++
+		case resultHeld:
+			held++
 		}
 	}
 
 	s.logger.Info("alertmanager webhook", "channel", channel.Slug,
-		"opened", opened, "resolved", resolved, "refreshed", refreshed)
+		"opened", opened, "resolved", resolved, "refreshed", refreshed, "held", held)
 
 	s.writeJSON(w, http.StatusOK, map[string]int{
-		"opened": opened, "resolved": resolved, "refreshed": refreshed,
+		"opened": opened, "resolved": resolved, "refreshed": refreshed, "held": held,
 	})
 }
 
@@ -117,6 +122,9 @@ const (
 	resultOpened
 	resultResolved
 	resultRefreshed
+	// resultHeld is a recovery that did not close its alert: close=manual,
+	// and nobody acknowledged it yet.
+	resultHeld
 )
 
 func (s *Server) applyAlert(channel store.Channel, incoming alertmanagerAlert) applyResult {
@@ -148,6 +156,19 @@ func (s *Server) applyAlert(channel store.Channel, incoming alertmanagerAlert) a
 			// Happens after a restart, or when the alert was created before
 			// this receiver existed.
 			return resultIgnored
+		}
+		// An alert that asks to be seen is not ended by its source alone:
+		// the recovery is recorded, the alert stays open, its reminders go
+		// on and nothing replaces its notification. The acknowledgement
+		// closes it (handleAckAlert). Already acknowledged, it closes now.
+		if existing.ClosesManually() && !existing.IsAcked() {
+			if err := s.store.HoldResolution(existing.ID, parseInstant(incoming.EndsAt)); err != nil {
+				s.logger.Error("holding the resolution", "error", err, "alert_id", existing.ID)
+				return resultIgnored
+			}
+			s.logger.Info("resolution held until acknowledged", "alert_id", existing.ID,
+				"channel", channel.Slug)
+			return resultHeld
 		}
 		if err := s.store.ResolveAlert(existing.ID, parseInstant(incoming.EndsAt)); err != nil {
 			s.logger.Error("resolving the alert", "error", err, "alert_id", existing.ID)
@@ -340,10 +361,33 @@ func (s *Server) handleAckAlert(w http.ResponseWriter, r *http.Request) {
 			s.logger.Info("alert acknowledged", "alert_id", alert.ID, "by", user.Username)
 			s.publishToChannel(alert.ChannelID, eventAlertAcked,
 				toAlertPayload(updated, channel.Slug))
+			updated = s.releaseHeldResolution(channel, updated)
 		}
 	}
 
 	s.writeJSON(w, http.StatusOK, toAlertPayload(updated, ""))
+}
+
+// releaseHeldResolution closes a close=manual alert whose source already
+// recovered, now that somebody saw it. It is dated when the source recovered,
+// not when it was acknowledged: the history says when the incident ended.
+// Anything else is returned unchanged.
+func (s *Server) releaseHeldResolution(channel store.Channel, alert store.Alert) store.Alert {
+	if alert.SourceResolvedAt == nil || !alert.IsOpen() {
+		return alert
+	}
+	if err := s.store.ResolveAlert(alert.ID, *alert.SourceResolvedAt); err != nil {
+		s.logger.Error("releasing the held resolution", "error", err, "alert_id", alert.ID)
+		return alert
+	}
+	closed, err := s.store.AlertByID(alert.ID)
+	if err != nil {
+		s.logger.Error("rereading the alert", "error", err)
+		return alert
+	}
+	s.logger.Info("held resolution released", "alert_id", alert.ID)
+	s.announceAlert(channel, closed, eventAlertResolved)
+	return closed
 }
 
 // handleUnackAlert takes an acknowledgement back. Acknowledging is the
@@ -443,6 +487,7 @@ func toAlertPayload(alert store.Alert, slug string) alertPayload {
 		ResolvedAt: alert.ResolvedAt, AckedBy: alert.AckedByName, AckedAt: alert.AckedAt,
 		ClosedBy:    alert.ClosedBy,
 		Occurrences: alert.Occurrences, ReminderCount: alert.ReminderCount,
+		SourceResolvedAt: alert.SourceResolvedAt,
 	}
 }
 

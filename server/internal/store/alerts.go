@@ -45,13 +45,33 @@ type Alert struct {
 	// one that beats forty times does not call for the same reaction as one
 	// that fired once.
 	Occurrences int
+	// SourceResolvedAt is when the source reported the alert over while it
+	// stayed open, waiting for somebody to acknowledge it (see ClosesManually).
+	// Nil otherwise.
+	SourceResolvedAt *time.Time
 }
+
+// LabelClose is the label an alerting rule sets to choose how its alerts end.
+// The only value it acts on is CloseManual.
+const (
+	LabelClose  = "close"
+	CloseManual = "manual"
+)
 
 // IsOpen reports whether the alert is still firing.
 func (a Alert) IsOpen() bool { return a.Status == AlertFiring }
 
 // IsAcked reports whether somebody took it.
 func (a Alert) IsAcked() bool { return a.AckedAt != nil }
+
+// ClosesManually reports whether the alert must be seen before it ends: its
+// source's recovery does not close it while nobody has acknowledged it.
+//
+// Made for what is brief and must not go unnoticed — an intrusion attempt
+// lasts minutes, so a rule over a short window recovers before morning, and a
+// resolution closes the alert, stops its reminders and replaces its
+// notification on the phone.
+func (a Alert) ClosesManually() bool { return a.Labels[LabelClose] == CloseManual }
 
 // Title builds a human title from the labels, preferring what Alertmanager
 // conventionally carries.
@@ -183,9 +203,12 @@ func (s *Store) RefreshAlert(id int64, input NewAlert) error {
 
 	// occurrences + 1: this is what turns a silent refresh into a piece of
 	// information rather than a plain non-event.
+	//
+	// source_resolved_at = NULL: a source firing again takes back the recovery
+	// a close=manual alert was holding; the occurrence simply goes on.
 	if _, err := s.db.Exec(
 		`UPDATE alerts SET severity = ?, labels = ?, annotations = ?, generator_url = ?,
-		                  occurrences = occurrences + 1
+		                  occurrences = occurrences + 1, source_resolved_at = NULL
 		  WHERE id = ?`,
 		input.Severity, string(labels), string(annotations), input.GeneratorURL, id); err != nil {
 		return fmt.Errorf("refreshing the alert: %w", err)
@@ -204,6 +227,27 @@ func (s *Store) ResolveAlert(id int64, at time.Time) error {
 		AlertResolved, at.UTC().Format(time.RFC3339), id, AlertFiring)
 	if err != nil {
 		return fmt.Errorf("resolving the alert: %w", err)
+	}
+	affected, _ := result.RowsAffected()
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// HoldResolution records the source's recovery of a firing alert without
+// closing it: status, reminders and notification are left alone. Used for a
+// close=manual alert nobody has acknowledged yet.
+func (s *Store) HoldResolution(id int64, at time.Time) error {
+	if at.IsZero() {
+		at = s.now()
+	}
+	result, err := s.db.Exec(
+		`UPDATE alerts SET source_resolved_at = MAX(?, started_at)
+		  WHERE id = ? AND status = ?`,
+		at.UTC().Format(time.RFC3339), id, AlertFiring)
+	if err != nil {
+		return fmt.Errorf("holding the resolution: %w", err)
 	}
 	affected, _ := result.RowsAffected()
 	if affected == 0 {
@@ -307,7 +351,8 @@ const alertColumns = `
 	SELECT a.id, a.channel_id, a.fingerprint, a.status, a.severity, a.labels,
 	       a.annotations, a.generator_url, a.started_at, a.resolved_at,
 	       a.acked_by, IFNULL(u.username, ''), a.acked_at,
-	       a.reminder_count, a.next_reminder_at, a.occurrences, a.closed_by
+	       a.reminder_count, a.next_reminder_at, a.occurrences, a.closed_by,
+	       a.source_resolved_at
 	  FROM alerts a
 	  LEFT JOIN users u ON u.id = a.acked_by`
 
@@ -329,12 +374,14 @@ func scanAlertRow(row rowScanner) (Alert, error) {
 		ackedBy     sql.NullInt64
 		ackedAt     sql.NullString
 		nextAt      sql.NullString
+		sourceEnded sql.NullString
 	)
 
 	err := row.Scan(&alert.ID, &alert.ChannelID, &alert.Fingerprint, &alert.Status,
 		&alert.Severity, &labels, &annotations, &alert.GeneratorURL, &started,
 		&resolved, &ackedBy, &alert.AckedByName, &ackedAt,
-		&alert.ReminderCount, &nextAt, &alert.Occurrences, &alert.ClosedBy)
+		&alert.ReminderCount, &nextAt, &alert.Occurrences, &alert.ClosedBy,
+		&sourceEnded)
 	if err != nil {
 		return Alert{}, err
 	}
@@ -347,6 +394,7 @@ func scanAlertRow(row rowScanner) (Alert, error) {
 	alert.ResolvedAt = optionalTime(resolved)
 	alert.AckedAt = optionalTime(ackedAt)
 	alert.NextReminderAt = optionalTime(nextAt)
+	alert.SourceResolvedAt = optionalTime(sourceEnded)
 	if ackedBy.Valid {
 		value := ackedBy.Int64
 		alert.AckedBy = &value
@@ -443,6 +491,9 @@ const (
 	AlertLogAcked    = "acked"
 	AlertLogResolved = "resolved"
 	AlertLogClosed   = "closed"
+	// AlertLogSourceResolved is the recovery a close=manual alert is holding
+	// back while it waits for an acknowledgement.
+	AlertLogSourceResolved = "source_resolved"
 )
 
 // LogOf builds an alert's history from what is already recorded, rather than
@@ -513,6 +564,12 @@ func (s *Store) LogOf(alert Alert) ([]AlertLogEntry, error) {
 		entries = append(entries, AlertLogEntry{
 			At: *alert.AckedAt, Kind: AlertLogAcked,
 			Detail: "by " + orUnknown(alert.AckedByName),
+		})
+	}
+	if alert.SourceResolvedAt != nil && alert.IsOpen() {
+		entries = append(entries, AlertLogEntry{
+			At: *alert.SourceResolvedAt, Kind: AlertLogSourceResolved,
+			Detail: "by Alertmanager, kept open until acknowledged",
 		})
 	}
 	if alert.ResolvedAt != nil {
